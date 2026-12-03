@@ -534,6 +534,28 @@ function renderSessionAlertBanner() {
     }
 }
 
+function renderAccountProfileChips(profile) {
+    if (!profile || typeof profile !== 'object') return ''
+    const chips = []
+    if (profile.level != null && String(profile.level).trim() !== '') {
+        const rawLvl = String(profile.level).trim()
+        const label = /^\d+$/.test(rawLvl) ? `Lv.${rawLvl}` : rawLvl
+        const tip = Number.isFinite(profile.lifetimeEarn) ? ` title="${escapeHtml(`累计获得 ${Number(profile.lifetimeEarn).toLocaleString('en-US')} 积分`)}"` : ''
+        chips.push(`<span class="meta-chip meta-chip--accent"${tip}>${escapeHtml(label)}</span>`)
+    }
+    if (Number.isFinite(profile.streakCounter)) {
+        chips.push(`<span class="meta-chip">连签 ${profile.streakCounter} 天</span>`)
+    }
+    if (Number.isFinite(profile.streakProtectionDays)) {
+        if (profile.streakProtectionDays <= 0) {
+            chips.push('<span class="meta-chip meta-chip--warn" title="年度防断签保护额度已用完">保护 0 天</span>')
+        } else {
+            chips.push(`<span class="meta-chip meta-chip--ok" title="防断签保护剩余额度">保护 ${profile.streakProtectionDays} 天</span>`)
+        }
+    }
+    return chips.join('')
+}
+
 function renderAccounts() {
     const list = $('#account-list')
     const empty = $('#accounts-empty')
@@ -570,6 +592,7 @@ function renderAccounts() {
                         <div class="account-item__email" title="${escapeHtml(account.email)}">${escapeHtml(account.email)}</div>
                         <div class="account-item__tags">
                             <span class="meta-chip">#${account.index}</span>
+                            ${renderAccountProfileChips(account.profile)}
                             ${extra.map(label => `<span class="meta-chip">${escapeHtml(label)}</span>`).join('')}
                         </div>
                     </div>
@@ -1543,6 +1566,46 @@ function bindEvents() {
         if (event.key === 'Enter') void savePanelPassword()
     })
     $('#btn-save-password')?.addEventListener('click', savePanelPassword)
+
+    $('#btn-export-backup')?.addEventListener('click', async () => {
+        const btn = $('#btn-export-backup')
+        if (!btn || btn.disabled) return
+        const includeSecrets = Boolean($('#s-backup-secrets')?.checked)
+        if (includeSecrets) {
+            const confirmed = await confirmDialog({
+                title: '导出包含敏感凭据的备份？',
+                message: '导出的 JSON 文件将包含明文账号密码、TOTP 密钥与推送密钥。仅建议在迁移服务器时使用，请妥善保管并切勿外传。',
+                confirmText: '确认导出',
+                danger: true
+            })
+            if (!confirmed) return
+        }
+        btn.disabled = true
+        const prevText = btn.textContent
+        btn.textContent = '导出中…'
+        try {
+            const payload = await api('/api/backup/export', { method: 'POST', body: { includeSecrets } })
+            const day = new Intl.DateTimeFormat('en-CA').format(Date.now())
+            const filename = `rewards-panel-backup-${day}${includeSecrets ? '-full' : ''}.json`
+            const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], { type: 'application/json;charset=utf-8' })
+            const url = URL.createObjectURL(blob)
+            const link = document.createElement('a')
+            link.href = url
+            link.download = filename
+            document.body.appendChild(link)
+            link.click()
+            link.remove()
+            setTimeout(() => URL.revokeObjectURL(url), 1500)
+            if (includeSecrets && $('#s-backup-secrets')) $('#s-backup-secrets').checked = false
+            toast('success', includeSecrets ? '完整配置备份已导出，请妥善保管' : '脱敏配置备份已导出')
+        } catch (error) {
+            if (error.status === 401) return showUnlock('会话已过期，请重新输入访问密码')
+            toast('error', `导出备份失败：${error.message}`)
+        } finally {
+            btn.disabled = false
+            btn.textContent = prevText
+        }
+    })
 
     $('#btn-start-login').addEventListener('click', handleStartLogin)
     $('#btn-reauth-login')?.addEventListener('click', handleStartLogin)

@@ -430,6 +430,8 @@ select:disabled, input:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .meta-chip { padding: 2px 8px; border-radius: var(--r-pill); background: var(--well); color: var(--fg-muted); font-size: 11px; font-weight: 500; }
 .meta-chip--accent { background: var(--accent-soft); color: var(--accent-fg); font-family: var(--font-mono); font-weight: 500; }
+.meta-chip--ok { background: var(--success-soft); color: var(--success); }
+.meta-chip--warn { background: var(--warning-soft); color: var(--warning); }
 
 /* ── 1. 解锁 & 2. 首次设置（iCloud 极简居中卡） ─────────────────────────── */
 
@@ -976,6 +978,8 @@ select:disabled, input:disabled { opacity: 0.5; cursor: not-allowed; }
 .activity-table td strong { display: block; font-weight: 500; }
 .activity-table td small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--fg-faint); max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-email, .activity-account { font-weight: 500; font-family: var(--font-mono); font-size: 12.5px; }
+.cell-profile { white-space: nowrap; }
+.cell-profile__chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .cell-gain { color: var(--success); font-weight: 600; }
 .cell-balance { font-weight: 600; }
 .cell-time { font-family: var(--font-mono); font-size: 12px; color: var(--fg-faint); white-space: nowrap; }

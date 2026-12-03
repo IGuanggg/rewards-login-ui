@@ -293,7 +293,7 @@
                                 <div class="card__head">
                                     <div>
                                         <h2>账号积分明细</h2>
-                                        <p class="muted">各账号会话与今日入账</p>
+                                        <p class="muted">各账号会话、等级连签与今日入账</p>
                                     </div>
                                 </div>
                                 <div class="activity-table-wrap" tabindex="0" aria-label="账号积分明细，可横向滚动">
@@ -302,6 +302,7 @@
                                             <tr>
                                                 <th>账号</th>
                                                 <th>会话</th>
+                                                <th>等级与连签</th>
                                                 <th class="num">今日得分</th>
                                                 <th class="num">当前余额</th>
                                                 <th>更新时间</th>
@@ -805,9 +806,23 @@
                                     </div>
 
                                     <div class="settings-col">
-                                        <h3 class="settings-group">环境自检</h3>
-                                        <ul class="checklist checklist--compact" id="settings-checks"></ul>
-                                        <pre class="code-block" id="cmd-hint"></pre>
+                                        <div class="settings-block">
+                                            <h3 class="settings-group">环境自检</h3>
+                                            <ul class="checklist checklist--compact" id="settings-checks"></ul>
+                                            <pre class="code-block" id="cmd-hint"></pre>
+                                        </div>
+
+                                        <div class="settings-block">
+                                            <h3 class="settings-group">配置备份导出</h3>
+                                            <p class="settings-note">导出账号列表、签到策略、每日定时与推送配置（不含大容量浏览器会话库）。</p>
+                                            <label class="check-row">
+                                                <input type="checkbox" id="s-backup-secrets" />
+                                                <span>包含账号密码、TOTP 与推送密钥（迁移服务器时勾选，请勿外传）</span>
+                                            </label>
+                                            <div class="form-actions">
+                                                <button class="ghost-btn ghost-btn--bordered" id="btn-export-backup" type="button">导出配置备份 (.json)</button>
+                                            </div>
+                                        </div>
                                     </div>
                                 </div>
                             </section>

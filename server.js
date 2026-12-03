@@ -22,8 +22,8 @@ import { randomBytes, createHmac, timingSafeEqual, createHash } from 'node:crypt
 import { DatabaseSync } from 'node:sqlite'
 import { createDesktopProxy } from './lib/desktop-proxy.mjs'
 import { ActivityStore, activityFile, redactLog } from './lib/activity-store.mjs'
-import { readTaskSettings, writeTaskSettings, readSchedule } from './lib/task-settings.mjs'
-import { notificationView, saveNotifications, sendTestNotification, formatRunNotification, formatSessionAlertNotification, samplePreviewRun, sampleSessionAlerts, notifySessionAlerts } from './lib/notifications.mjs'
+import { readTaskSettings, writeTaskSettings, readSchedule, readQueryMode } from './lib/task-settings.mjs'
+import { notificationConfig, notificationView, saveNotifications, sendTestNotification, formatRunNotification, formatSessionAlertNotification, samplePreviewRun, sampleSessionAlerts, notifySessionAlerts } from './lib/notifications.mjs'
 import { inspectCookieHealth, readSessionHealthMap, recordSessionHealth, clearSessionHealth, probeBingSession, collectSessionAlerts } from './lib/session-health.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -914,13 +914,155 @@ function preflight(botDir) {
 
 const mask = value => (!value ? '' : value.length <= 4 ? '••••' : `${value.slice(0, 2)}••••${value.slice(-2)}`)
 
-function buildAccountsPayload(botDir) {
+function readAccountProfilesSafe() {
+    try {
+        if (!activityStore && !fs.existsSync(activityFile(CONFIG_FILE))) return new Map()
+        return activity().accountProfiles()
+    } catch {
+        return new Map()
+    }
+}
+
+function sanitizeUrlSecrets(raw) {
+    return String(raw)
+        .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+(?::[^/\s@]*)?)@/gi, '$1[REDACTED]@')
+        .replace(
+            /https?:\/\/[^\s"']*(?:\/api\/webhooks\/|hooks\.slack\.com\/services\/|oapi\.dingtalk\.com\/robot\/send|qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/)[^\s"']*/gi,
+            '[REDACTED]'
+        )
+        .replace(/([?&](?:token|key|secret|password|passwd|auth|access_token|api_key|sendkey)=)[^\s&#"']+/gi, '$1[REDACTED]')
+}
+
+const ALWAYS_STRIP_ENV_KEY_RE = /^(?:PANEL_TOKEN|CONTROL_API_TOKEN|API_TOKEN)$/i
+const SECRET_ENV_KEY_RE = /(PASSWORD|PASSWD|_PASS$|SECRET|TOKEN|KEY|AUTH|COOKIE|WEBHOOK|PROXY_USERNAME|PROXY_USER)/i
+
+function sanitizeEnvForBackup(envText, { includeSecrets = false } = {}) {
+    const eol = envText.includes('\r\n') ? '\r\n' : '\n'
+    return envText
+        .split(/\r?\n/)
+        .map(line => {
+            const trimmed = line.trim()
+            if (!trimmed) return line
+            const commentMatch = /^(\s*#\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(line)
+            if (commentMatch) {
+                const [, prefix, key, rest] = commentMatch
+                if (ALWAYS_STRIP_ENV_KEY_RE.test(key) || (!includeSecrets && SECRET_ENV_KEY_RE.test(key))) {
+                    return `${prefix}${key}=`
+                }
+                return includeSecrets ? line : `${prefix}${key}=${sanitizeUrlSecrets(rest)}`
+            }
+            if (trimmed.startsWith('#')) return includeSecrets ? line : sanitizeUrlSecrets(line)
+            const eq = line.indexOf('=')
+            if (eq === -1) return line
+            const key = line.slice(0, eq).trim()
+            const val = line.slice(eq + 1)
+            if (ALWAYS_STRIP_ENV_KEY_RE.test(key)) return `${key}=`
+            if (!includeSecrets && SECRET_ENV_KEY_RE.test(key)) return `${key}=`
+            return includeSecrets ? line : `${key}=${sanitizeUrlSecrets(val)}`
+        })
+        .join(eol)
+}
+
+function redactObjectSecrets(value, keyPath = '') {
+    if (!value || typeof value !== 'object') {
+        return typeof value === 'string' ? sanitizeUrlSecrets(value) : value
+    }
+    if (Array.isArray(value)) return value.map(item => redactObjectSecrets(item, keyPath))
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+        const nextPath = keyPath ? `${keyPath}.${k}` : k
+        const sensitive =
+            /(?:token|secret|password|passwd|passphrase|cookie|authorization|webhook)/i.test(k) ||
+            /(?:^|[a-z0-9_])(?:auth|keys?)$/i.test(k) ||
+            (/proxy/i.test(keyPath) && /^(?:user|username|pass|password)$/i.test(k)) ||
+            (k.toLowerCase() === 'url' && /webhook/i.test(keyPath))
+        if (sensitive) {
+            if (v == null || v === '' || typeof v === 'boolean') out[k] = v
+            else if (Array.isArray(v)) out[k] = v.map(item => (item && typeof item === 'object' ? redactObjectSecrets(item, nextPath) : '[REDACTED]'))
+            else if (typeof v === 'object') out[k] = redactObjectSecrets(v, nextPath)
+            else out[k] = '[REDACTED]'
+        } else if (v && typeof v === 'object') {
+            out[k] = redactObjectSecrets(v, nextPath)
+        } else if (typeof v === 'string') {
+            out[k] = sanitizeUrlSecrets(v)
+        } else {
+            out[k] = v
+        }
+    }
+    return out
+}
+
+function buildBackupPayload({ includeSecrets = false } = {}) {
+    const dir = currentBotDir()
+    let accountsEnv = null
+    let botConfig = null
+    let rawBotConfig = null
+    let accountCount = 0
+    if (dir) {
+        const envPath = path.join(dir, '.env')
+        if (fs.existsSync(envPath)) {
+            const rawEnv = fs.readFileSync(envPath, 'utf8')
+            accountCount = readEnvModel(envPath).accounts.size
+            accountsEnv = sanitizeEnvForBackup(rawEnv, { includeSecrets })
+        }
+        rawBotConfig = loadBotConfig(dir).data
+        if (rawBotConfig) {
+            const cloned = structuredClone(rawBotConfig)
+            botConfig = includeSecrets ? cloned : redactObjectSecrets(cloned)
+        }
+    }
+    let schedule = null
+    try {
+        const s = readSchedule(CONFIG_FILE)
+        schedule = { enabled: s.enabled, runAt: s.runAt, timezone: s.timezone }
+    } catch {}
+    const queryMode = readQueryMode(CONFIG_FILE, rawBotConfig) || 'existing'
+    const notifications = includeSecrets
+        ? (() => {
+              const c = notificationConfig(CONFIG_FILE)
+              return {
+                  provider: c.provider,
+                  enabled: c.enabled,
+                  onlyProblems: c.onlyProblems,
+                  sessionAlerts: c.sessionAlerts !== false,
+                  token: c.token || '',
+                  server: c.server || ''
+              }
+          })()
+        : (() => {
+              const v = notificationView(CONFIG_FILE)
+              return {
+                  provider: v.provider,
+                  enabled: v.enabled,
+                  onlyProblems: v.onlyProblems,
+                  sessionAlerts: v.sessionAlerts,
+                  hasToken: v.hasToken,
+                  server: v.server ? '[REDACTED]' : ''
+              }
+          })()
+    return {
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        panelVersion: '2.2.0',
+        includeSecrets: Boolean(includeSecrets),
+        accountCount,
+        accountsEnv,
+        botConfig,
+        schedule,
+        queryMode,
+        notifications
+    }
+}
+
+function buildAccountsPayload(botDir, { profiles } = {}) {
     const inspection = inspectBotRepo(botDir)
     if (!inspection.ok) return { ok: false, reason: inspection.missing, accounts: [] }
 
     const envPath = path.join(inspection.dir, '.env')
     const model = readEnvModel(envPath)
     const sessions = readSessionRows(inspection.dir)
+    const resolvedProfiles = profiles ?? readAccountProfilesSafe()
     const byEmail = new Map()
     for (const row of sessions.rows) {
         const key = row.email.toLowerCase()
@@ -932,12 +1074,14 @@ function buildAccountsPayload(botDir) {
         .sort((a, b) => a.index - b.index)
         .map(account => {
             const email = account.values.EMAIL ?? ''
-            const record = byEmail.get(email.toLowerCase()) ?? {}
+            const emailKey = email.toLowerCase()
+            const record = byEmail.get(emailKey) ?? {}
             const proxyUrl = account.values.PROXY_URL ?? ''
             const proxyPort = account.values.PROXY_PORT ?? ''
             return {
                 index: account.index,
                 email,
+                profile: resolvedProfiles.get(emailKey) || null,
                 hasPassword: Boolean(account.values.PASSWORD),
                 hasTotp: Boolean(account.values.TOTP_SECRET),
                 hasRecovery: Boolean(account.values.RECOVERY_EMAIL),
@@ -1851,11 +1995,13 @@ const server = http.createServer(async (req, res) => {
 
         /* ── 持久化签到记录 ── */
         if (pathname === '/api/dashboard' && req.method === 'GET') {
-            const history = activity().overview()
-            const accountsPayload = buildAccountsPayload(currentBotDir())
+            const botDir = currentBotDir()
+            const profiles = activity().accountProfiles()
+            const history = activity().overview(Date.now(), { profiles })
+            const accountsPayload = buildAccountsPayload(botDir, { profiles })
             const accounts = accountsPayload.accounts || []
             let config = {}, upstreamVersion = null
-            try { config = readTaskSettings(currentBotDir(), CONFIG_FILE); upstreamVersion = JSON.parse(fs.readFileSync(path.join(currentBotDir(), 'package.json'), 'utf8')).version || null } catch {}
+            try { config = readTaskSettings(botDir, CONFIG_FILE); upstreamVersion = JSON.parse(fs.readFileSync(path.join(botDir, 'package.json'), 'utf8')).version || null } catch {}
             const known = new Map(history.accounts.map(account => [account.email.toLowerCase(), account]))
             const current = accounts.map(account => {
                 const mobileStatus = account.sessions.mobile?.status || 'missing'
@@ -1880,7 +2026,8 @@ const server = http.createServer(async (req, res) => {
                     partialSession: (mobileSaved || desktopSaved) && !(mobileSaved && desktopSaved),
                     todayPoints: hist?.todayPoints ?? null,
                     balance: hist?.balance ?? probedBalance,
-                    balanceAt: hist?.balanceAt ?? account.sessions.desktop?.checkedAt ?? account.sessions.mobile?.checkedAt ?? null
+                    balanceAt: hist?.balanceAt ?? account.sessions.desktop?.checkedAt ?? account.sessions.mobile?.checkedAt ?? null,
+                    profile: hist?.profile || account.profile || null
                 }
             })
             let scheduleState = null
@@ -1924,6 +2071,15 @@ const server = http.createServer(async (req, res) => {
                 return json(res, 422, { error: '日志查询参数不正确' })
             }
             return json(res, 200, activity().logs(url.searchParams.get('id') || '', { before, level }))
+        }
+
+        if (pathname === '/api/backup/export' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body != null && (typeof body !== 'object' || Array.isArray(body))) {
+                return json(res, 422, { error: '备份导出参数格式不正确' })
+            }
+            const includeSecrets = body?.includeSecrets === true
+            return json(res, 200, buildBackupPayload({ includeSecrets }))
         }
 
         /* ── Control API ── */

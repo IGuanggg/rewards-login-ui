@@ -78,6 +78,28 @@ const fmtTime = value => (value ? new Date(value).toLocaleString('zh-CN', { hour
 const fmtNum = value => (value == null ? '—' : Number(value).toLocaleString('en-US'))
 const fmtGain = value => (value == null ? '—' : Number(value) > 0 ? `+${Number(value).toLocaleString('en-US')}` : String(value))
 
+function formatProfileChips(profile, esc) {
+    if (!profile || typeof profile !== 'object') return '<span class="muted">—</span>'
+    const chips = []
+    if (profile.level != null && String(profile.level).trim() !== '') {
+        const rawLvl = String(profile.level).trim()
+        const label = /^\d+$/.test(rawLvl) ? `Lv.${rawLvl}` : rawLvl
+        const tip = Number.isFinite(profile.lifetimeEarn) ? ` title="${esc(`累计获得 ${fmtNum(profile.lifetimeEarn)} 积分`)}"` : ''
+        chips.push(`<span class="meta-chip meta-chip--accent"${tip}>${esc(label)}</span>`)
+    }
+    if (Number.isFinite(profile.streakCounter)) {
+        chips.push(`<span class="meta-chip">连签 ${profile.streakCounter} 天</span>`)
+    }
+    if (Number.isFinite(profile.streakProtectionDays)) {
+        if (profile.streakProtectionDays <= 0) {
+            chips.push('<span class="meta-chip meta-chip--warn" title="年度防断签保护额度已用完">保护 0 天</span>')
+        } else {
+            chips.push(`<span class="meta-chip meta-chip--ok" title="防断签保护剩余额度">保护 ${profile.streakProtectionDays} 天</span>`)
+        }
+    }
+    return chips.length ? `<span class="cell-profile__chips">${chips.join('')}</span>` : '<span class="muted">—</span>'
+}
+
 export function createDashboard({ api, escapeHtml: esc, onUnauthorized }) {
     const $ = s => document.querySelector(s)
     let timer,
@@ -135,10 +157,10 @@ export function createDashboard({ api, escapeHtml: esc, onUnauthorized }) {
                                   : account.partialSession
                                     ? `<span class="tag tag--warn">${account.mobileSaved === false ? '缺手机端' : '缺电脑端'}</span>`
                                     : '<span class="tag tag--warn">待登录</span>'
-                          return `<tr><td class="cell-email">${esc(account.email)}</td><td>${sessionTag}</td><td class="num${Number(account.todayPoints) > 0 ? ' cell-gain' : ''}">${fmtGain(account.todayPoints)}</td><td class="num cell-balance">${fmtNum(account.balance)}</td><td class="cell-time">${fmtTime(account.balanceAt)}</td></tr>`
+                          return `<tr><td class="cell-email">${esc(account.email)}</td><td>${sessionTag}</td><td class="cell-profile">${formatProfileChips(account.profile, esc)}</td><td class="num${Number(account.todayPoints) > 0 ? ' cell-gain' : ''}">${fmtGain(account.todayPoints)}</td><td class="num cell-balance">${fmtNum(account.balance)}</td><td class="cell-time">${fmtTime(account.balanceAt)}</td></tr>`
                       })
                       .join('')
-                : '<tr><td colspan="5" class="activity-table-empty">还没有账号，请前往「账号」页添加并登录。</td></tr>'
+                : '<tr><td colspan="6" class="activity-table-empty">还没有账号，请前往「账号」页添加并登录。</td></tr>'
             $('#dash-error').hidden = true
         } catch (error) {
             if (error.status === 401) {

@@ -19,7 +19,9 @@ function fixture(t, registerCleanup = true) {
     const original = { headless: true, clusters: 1, sessionPath: 'sessions', workers: { doDailyCheckIn: true, doDesktopSearch: false },
         searchSettings: { searchDelay: { min: '30sec', max: '1min' }, queryEngines: ['wikipedia'], parallelSearching: false },
         accountDelay: { min: '1min', max: '3min' }, contintueOnBotWarning: false, skipNonPointTasks: true,
-        webhook: { telegram: { botToken: 'synthetic-secret' } } }
+        webhook: { telegram: { botToken: 'synthetic-secret' }, discord: { url: 'https://discord.com/api/webhooks/111/secret-hook' } },
+        customSendKey: 'sendkey-secret-value',
+        secretTokens: ['arr-secret-1'] }
     fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(original))
     fs.writeFileSync(path.join(dir, 'config.example.json'), JSON.stringify(original))
     const panel = path.join(dir, 'panel.json')
@@ -88,7 +90,7 @@ test('authenticated UI API starts selected accounts, reports real state and stop
     fs.writeFileSync(path.join(dir, 'scripts/main/manualLogin.js'), '')
     fs.writeFileSync(path.join(dir, 'scripts/utils.js'), '')
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'microsoft-rewards-script' }))
-    fs.writeFileSync(path.join(dir, '.env'), 'ACCOUNT_3_EMAIL=sample@example.invalid\nACCOUNT_3_PASSWORD=synthetic\n')
+    fs.writeFileSync(path.join(dir, '.env'), '# ACCOUNT_1_PASSWORD=commented-old-secret\nPANEL_TOKEN=env-panel-master-secret\nHTTP_PROXY=http://proxyuser:proxypass@127.0.0.1:7890\nACCOUNT_3_EMAIL=sample@example.invalid\nACCOUNT_3_PASSWORD=synthetic\n')
     fs.mkdirSync(path.join(dir, 'dist')); fs.writeFileSync(path.join(dir, 'dist/index.js'), '')
     for (const dep of ['patchright', 'fingerprint-generator', 'fingerprint-injector', 'otpauth', 'ghost-cursor-playwright-port']) fs.mkdirSync(path.join(dir, 'node_modules', dep), { recursive: true })
     const browsers = path.join(dir, 'browsers')
@@ -96,7 +98,7 @@ test('authenticated UI API starts selected accounts, reports real state and stop
     fs.writeFileSync(path.join(browsers, 'chromium-1/chrome-win64/chrome.exe'), 'never executed')
     const store = new ActivityStore(path.join(dir, 'activity.db'))
     const id = store.begin()
-    store.finish(id, 0, { finished: true, collected: 0, accounts: [{ email: 'sample@example.invalid', success: true }] }); store.close()
+    store.finish(id, 0, { finished: true, collected: 0, accounts: [{ email: 'sample@example.invalid', success: true, level: 2, lifetimeEarn: 4200, streakProtection: { enabled: true, remainingDays: 9, streakCounter: 12 } }] }); store.close()
     let remoteState = 'idle', starts = 0, stops = 0, selected
     control = http.createServer(async (req, res) => {
         res.setHeader('Content-Type', 'application/json')
@@ -120,6 +122,7 @@ test('authenticated UI API starts selected accounts, reports real state and stop
     for (let i = 0; i < 60; i++) { try { ready = (await fetch(base + '/api/auth/state')).ok } catch {} if (ready) break; await new Promise(resolve => setTimeout(resolve, 50)) }
     assert.ok(ready)
     for (const route of ['/api/control/status', '/api/task-settings', '/api/dashboard', '/api/notifications']) assert.equal((await fetch(base + route)).status, 401)
+    assert.equal((await fetch(base + '/api/backup/export', { method: 'POST' })).status, 401)
     const login = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) })
     const cookie = login.headers.get('set-cookie').split(';')[0]
     const request = (route, body, method = 'POST') => fetch(base + route, { method: body ? method : 'GET', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
@@ -134,9 +137,37 @@ test('authenticated UI API starts selected accounts, reports real state and stop
     assert.equal(overview.accounts.length, 1)
     assert.equal(overview.todayPoints, 0)
     assert.equal(overview.accounts[0].balance, null)
+    assert.equal(overview.accounts[0].profile?.level, '2')
+    assert.equal(overview.accounts[0].profile?.streakCounter, 12)
+    assert.equal(overview.accounts[0].profile?.streakProtectionDays, 9)
+    const accountsRes = await (await request('/api/accounts')).json()
+    assert.equal(accountsRes.accounts[0].profile?.level, '2')
+    assert.equal(accountsRes.accounts[0].profile?.streakCounter, 12)
     const notice = await request('/api/notifications', { enabled: false, provider: 'pushplus', onlyProblems: true, token: 'synthetic-key' }, 'PUT')
     assert.equal(notice.status, 200); assert.equal((await notice.json()).hasToken, true)
     assert.equal(JSON.stringify(await (await request('/api/notifications')).json()).includes('synthetic-key'), false)
+
+    // Backup export redacts secrets by default, includes app credentials when explicitly requested, and never leaks panelToken
+    const redactedBackup = await (await request('/api/backup/export', { includeSecrets: false })).json()
+    assert.equal(redactedBackup.includeSecrets, false)
+    assert.equal(redactedBackup.accountCount, 1)
+    assert.match(redactedBackup.accountsEnv, /ACCOUNT_3_EMAIL=sample@example\.invalid/)
+    assert.match(redactedBackup.accountsEnv, /ACCOUNT_3_PASSWORD=(?:\r?\n|$)/)
+    assert.equal(redactedBackup.botConfig.webhook.discord.url, '[REDACTED]')
+    assert.equal(redactedBackup.botConfig.customSendKey, '[REDACTED]')
+    assert.deepEqual(redactedBackup.botConfig.secretTokens, ['[REDACTED]'])
+    for (const secret of ['synthetic-secret', 'secret-hook', 'sendkey-secret-value', 'arr-secret-1', 'commented-old-secret', 'proxypass', 'env-panel-master-secret', 'synthetic-key', token]) {
+        assert.equal(JSON.stringify(redactedBackup).includes(secret), false, `redacted backup must not contain ${secret}`)
+    }
+
+    const fullBackup = await (await request('/api/backup/export', { includeSecrets: true })).json()
+    assert.equal(fullBackup.includeSecrets, true)
+    assert.match(fullBackup.accountsEnv, /ACCOUNT_3_PASSWORD=synthetic/)
+    assert.equal(fullBackup.botConfig.webhook.telegram.botToken, 'synthetic-secret')
+    assert.equal(fullBackup.botConfig.webhook.discord.url, 'https://discord.com/api/webhooks/111/secret-hook')
+    assert.equal(fullBackup.notifications.token, 'synthetic-key')
+    assert.equal(JSON.stringify(fullBackup).includes(token), false)
+    assert.equal(JSON.stringify(fullBackup).includes('env-panel-master-secret'), false)
     const next = bodyFor(settings)
     assert.equal((await request('/api/task-settings', next, 'PUT')).status, 200)
     assert.equal((await request('/api/control/start', { payload: { accountIndex: 3 } })).status, 202)

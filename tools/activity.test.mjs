@@ -246,3 +246,141 @@ test('v5 cancelled/partial runs preserve earned points and live balance, and ove
     assert.equal(overview.attention, (day.summary.attention || 0) + (day.summary.failedRuns || 0))
     assert.equal(overview.attention, 1)
 })
+
+test('v5 unified search pool quota-unavailable and punchcard metadata finish as completed while preserving real errors', t => {
+    const db = store(t)
+    const cleanRun = db.begin()
+    db.append(cleanRun, entry('ACTIVITY-RESULT', 'Desktop search quota | completed | points earned: 90', { platform: 'DESKTOP', level: 'info' }))
+    db.append(cleanRun, entry('ACTIVITY-RESULT', 'Mobile search quota | completion not confirmed | quota unavailable', { platform: 'MOBILE', level: 'warn' }))
+    db.append(cleanRun, entry('ACTIVITY-RESULT', 'Punchcard | completion not confirmed | quest children unavailable', { platform: 'DESKTOP', level: 'warn' }))
+    db.append(cleanRun, entry('ACTIVITY-RESULT', 'Punchcard child: "Xbox: Play 3 games" | completion not confirmed | server acknowledged', { platform: 'DESKTOP', level: 'warn' }))
+    db.finish(cleanRun, 0, {
+        collected: 155,
+        finished: true,
+        accounts: [{
+            email: account,
+            success: false,
+            initialPoints: 1000,
+            finalPoints: 1155,
+            collectedPoints: 155,
+            level: 2,
+            lifetimeEarn: 3630,
+            streakProtection: { enabled: false, remainingDays: 0, streakCounter: 8 },
+            error: 'Mobile search quota: quota unavailable; Punchcard: quest children unavailable; Punchcard child: "Xbox: Play 3 games": server acknowledged'
+        }]
+    })
+
+    const cleanDetail = db.detail(cleanRun)
+    assert.equal(cleanDetail.run.state, 'completed')
+    assert.equal(cleanDetail.run.accounts[0].success, true)
+    assert.equal(cleanDetail.run.accounts[0].error, null)
+    assert.equal(cleanDetail.run.accounts[0].level, '2')
+    assert.equal(cleanDetail.run.accounts[0].streakCounter, 8)
+    assert.equal(cleanDetail.run.accounts[0].streakProtectionDays, 0)
+    assert.equal(db.day().summary.attention, 0)
+    assert.equal(db.overview().attention, 0)
+
+    const mixedRun = db.begin()
+    db.append(mixedRun, entry('ACTIVITY-RESULT', 'Search | failed | Bing request left the authenticated Bing session', { platform: 'DESKTOP', level: 'error' }))
+    db.finish(mixedRun, 0, {
+        collected: 0,
+        finished: true,
+        accounts: [{
+            email: account,
+            success: false,
+            initialPoints: 1155,
+            finalPoints: 1155,
+            collectedPoints: 0,
+            error: 'Mobile search quota: quota unavailable; Search: Bing request left the authenticated Bing session; Mobile search quota: quota unavailable'
+        }]
+    })
+
+    const mixedDetail = db.detail(mixedRun)
+    assert.equal(mixedDetail.run.state, 'partial')
+    assert.equal(mixedDetail.run.accounts[0].success, false)
+    assert.equal(mixedDetail.run.accounts[0].error, 'Search: Bing request left the authenticated Bing session')
+
+    // Prior failed/partial task state in the same category must not be overwritten by later benign skipped/processed events,
+    // and Desktop search quota unavailable is NOT treated as benign
+    const priorErrRun = db.begin()
+    db.append(priorErrRun, entry('ACTIVITY-RESULT', 'Punchcard | failed | Unexpected error', { platform: 'DESKTOP', level: 'error' }))
+    db.append(priorErrRun, entry('ACTIVITY-RESULT', 'Punchcard | completion not confirmed | quest children unavailable', { platform: 'DESKTOP', level: 'warn' }))
+    db.append(priorErrRun, entry('ACTIVITY-RESULT', 'Desktop search quota | completion not confirmed | quota unavailable', { platform: 'DESKTOP', level: 'warn' }))
+    db.finish(priorErrRun, 0, summary)
+    const priorTasks = Object.fromEntries(db.detail(priorErrRun).tasks.map(item => [item.category, item]))
+    assert.equal(priorTasks.PUNCHCARD.state, 'partial')
+    assert.equal(priorTasks['SEARCH-BING'].state, 'partial')
+    assert.equal(db.detail(priorErrRun).run.state, 'partial')
+})
+
+test('reopening database upgrades historical false partial quota runs and recovers account profiles from REACT-PARSE events', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'activity-quota-upgrade-'))
+    const file = path.join(dir, 'activity.db')
+    t.after(() => {
+        assert.equal(path.dirname(dir), path.resolve(os.tmpdir()))
+        assert.ok(path.basename(dir).startsWith('activity-quota-upgrade-'))
+        fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    let db = new ActivityStore(file)
+    const benignId = db.begin()
+    const realFailId = db.begin()
+    const now = Date.now()
+    db.db.prepare('INSERT INTO activity_tasks(run_id,account,platform,category,label,state,started_at,updated_at,points,errors,message) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+        .run(benignId, account, 'DESKTOP', 'SEARCH-BING', 'Bing 搜索', 'completed', now, now, 90, 0, 'Desktop search quota | completed | points earned: 90')
+    db.db.prepare('INSERT INTO activity_tasks(run_id,account,platform,category,label,state,started_at,updated_at,points,errors,message) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+        .run(benignId, account, 'MOBILE', 'SEARCH-BING', 'Bing 搜索', 'partial', now, now, null, 0, 'Mobile search quota | completion not confirmed | quota unavailable')
+    db.db.prepare('UPDATE activity_runs SET ended_at=?, state=?, exit_code=?, points=?, snapshot=? WHERE id=?').run(
+        now,
+        'partial',
+        0,
+        155,
+        JSON.stringify({
+            collected: 155,
+            finished: true,
+            currentAccount: null,
+            accounts: [{ email: account, success: false, initialPoints: 500, finalPoints: 655, collectedPoints: 155, error: 'Mobile search quota: quota unavailable; Punchcard: quest children unavailable' }]
+        }),
+        benignId
+    )
+    db.append(benignId, entry('REACT-PARSE', `Snapshot complete | offers=23 | reportable=14 | streaks=3 | streakProtectionEnabled=true | streakProtectionRemainingDays=11 | streakCounter=14 | level=Level 2 | account=${account}`, { platform: 'DESKTOP' }))
+    db.append(benignId, entry('ACCOUNT-INFO', 'Account information observed | level=2 | pointsProgress=710 | pointsRemaining=40 | lifetimeEarn=18420', { platform: 'DESKTOP' }))
+
+    db.db.prepare('UPDATE activity_runs SET ended_at=?, state=?, exit_code=?, points=?, snapshot=? WHERE id=?').run(
+        now,
+        'partial',
+        0,
+        0,
+        JSON.stringify({
+            collected: 0,
+            finished: true,
+            currentAccount: null,
+            accounts: [{ email: 'other@example.invalid', success: false, initialPoints: 200, finalPoints: 200, collectedPoints: 0, error: 'Mobile search quota: quota unavailable; Login failed at SIGN_IN' }]
+        }),
+        realFailId
+    )
+    db.close()
+
+    db = new ActivityStore(file)
+    const upgraded = db.detail(benignId)
+    assert.equal(upgraded.run.state, 'completed')
+    assert.equal(upgraded.run.accounts[0].success, true)
+    assert.equal(upgraded.run.accounts[0].error, null)
+    assert.equal(upgraded.tasks.find(item => item.platform === 'MOBILE').state, 'skipped')
+
+    const stillPartial = db.detail(realFailId)
+    assert.equal(stillPartial.run.state, 'partial')
+    assert.equal(stillPartial.run.accounts[0].success, false)
+    assert.equal(stillPartial.run.accounts[0].error, 'Login failed at SIGN_IN')
+
+    const profile = db.overview().accounts.find(item => item.email === account)?.profile
+    assert.deepEqual(profile, {
+        email: account,
+        level: '2',
+        lifetimeEarn: 18420,
+        streakCounter: 14,
+        streakProtectionEnabled: true,
+        streakProtectionDays: 11
+    })
+    db.close()
+})
