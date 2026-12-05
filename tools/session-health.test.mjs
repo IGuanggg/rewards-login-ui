@@ -80,16 +80,28 @@ test('inspectCookieHealth classifies valid, expiring, expired, missing, and auto
     assert.equal(refreshed.status, 'valid')
 })
 
-test('detectRuntimeSessionInvalidations flags real auth failures and ignores cn.bing.com redirect or cancellation', () => {
+test('detectRuntimeSessionInvalidations flags real auth failures and ignores transient oauth waits, recovery, cn.bing.com redirect, or cancellation', () => {
     const falseAlarms = detectRuntimeSessionInvalidations(
         {
             accounts: [
                 { email: 'a@example.com', error: 'Search: Bing request left the authenticated Bing session; Punchcard: quest children unavailable' },
-                { email: 'b@example.com', error: 'Run cancelled' }
+                { email: 'b@example.com', error: 'Run cancelled' },
+                { email: 'wait@example.com', success: false, error: 'Search: Error reading response stream: reqwest::Error { kind: Decode, source: reqwest::Error { kind: Body, source: TimedOut } }' },
+                { email: 'recovered@example.com', success: true, error: null }
             ]
         },
         [
-            { account: 'a@example.com', platform: 'DESKTOP', level: 'error', title: 'SEARCH-BING', message: 'Error in doSearch | Bing request left the authenticated Bing session' }
+            { account: 'a@example.com', platform: 'DESKTOP', level: 'error', title: 'SEARCH-BING', message: 'Error in doSearch | Bing request left the authenticated Bing session' },
+            // Real Dec-5 scenario: transient OAuth polling warn during normal Bing SSO handshake, followed by successful snapshot & flow
+            { account: 'wait@example.com', platform: 'DESKTOP', level: 'warn', title: 'LOGIN', message: 'Unknown state at login.live.com/oauth20_authorize.srf, waiting' },
+            { account: 'wait@example.com', platform: 'DESKTOP', level: 'warn', title: 'LOGIN', message: 'Stuck in state "SIGN_IN_METHOD_PICKER" for 4 loops, refreshing page' },
+            { account: 'wait@example.com', platform: 'DESKTOP', level: 'warn', title: 'LOGIN-BING', message: 'Could not verify Bing session' },
+            { account: 'wait@example.com', platform: 'DESKTOP', level: 'debug', title: 'REACT-PARSE', message: 'Snapshot complete | offers=15 | level=3' },
+            { account: 'wait@example.com', platform: 'MAIN', level: 'info', title: 'FLOW', message: 'Desktop sign-in browser closed; continuing with its saved cookies over HTTP' },
+            // Transient auth warning that recovered later in the same run on the same platform
+            { account: 'recovered@example.com', platform: 'DESKTOP', level: 'warn', title: 'LOGIN', message: 'Redirected to login.live.com/login.srf' },
+            { account: 'recovered@example.com', platform: 'DESKTOP', level: 'info', title: 'LOGIN', message: 'Successfully logged in' },
+            { account: 'recovered@example.com', platform: 'MAIN', level: 'info', title: 'FLOW', message: 'Desktop sign-in browser closed; continuing with its saved cookies over HTTP' }
         ]
     )
     assert.equal(falseAlarms.length, 0)
@@ -97,17 +109,24 @@ test('detectRuntimeSessionInvalidations flags real auth failures and ignores cn.
     const real = detectRuntimeSessionInvalidations(
         {
             accounts: [
-                { email: 'c@example.com', error: 'Login failed or aborted at state: SIGN_IN_METHOD_PICKER' }
+                { email: 'c@example.com', error: 'Search: Bing request left the authenticated Bing session; Login failed or aborted at state: SIGN_IN_METHOD_PICKER' },
+                { email: 'd@example.com', error: 'Bing sign-in failed at SIGN_IN_METHOD_PICKER' }
             ]
         },
         [
-            { account: 'c@example.com', platform: 'DESKTOP', level: 'error', title: 'LOGIN', message: 'Login failed or aborted at state: SIGN_IN_METHOD_PICKER' }
+            { account: 'c@example.com', platform: 'DESKTOP', level: 'error', title: 'LOGIN', message: 'Login failed or aborted at state: SIGN_IN_METHOD_PICKER' },
+            // Desktop succeeds, Mobile actually fails login -> only mobile should be flagged
+            { account: 'd@example.com', platform: 'DESKTOP', level: 'info', title: 'LOGIN', message: 'Successfully logged in' },
+            { account: 'd@example.com', platform: 'MAIN', level: 'info', title: 'FLOW', message: 'Desktop sign-in browser closed; continuing with its saved cookies over HTTP' },
+            { account: 'd@example.com', platform: 'MOBILE', level: 'error', title: 'LOGIN', message: 'Fatal error: Bing sign-in failed at SIGN_IN_METHOD_PICKER' }
         ]
     )
-    assert.equal(real.length, 1)
-    assert.equal(real[0].email, 'c@example.com')
-    assert.equal(real[0].platform, 'desktop')
-    assert.equal(real[0].status, 'invalid')
+    assert.equal(real.length, 2)
+    assert.deepEqual(
+        real.map(item => `${item.email}|${item.platform}`).sort(),
+        ['c@example.com|desktop', 'd@example.com|mobile']
+    )
+    assert.equal(real.every(item => item.status === 'invalid'), true)
 })
 
 test('probeBingSession follows www.bing.com -> cn.bing.com, distinguishes valid/invalid/redirect/network error', async () => {
